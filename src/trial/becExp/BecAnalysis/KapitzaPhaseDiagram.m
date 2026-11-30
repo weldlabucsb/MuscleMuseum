@@ -3,9 +3,24 @@ classdef KapitzaPhaseDiagram < BecAnalysis
     %:class:`KapitzaPhaseDiagram` live 1D/2D parameter scan analysis for Kapitza pendulum.
     
     properties
-        MetricName string = "StdDev2" % "IPR", "CentralAtomFraction", "StdDev", "StdDev2"
+        MetricName string = "StdDev2" % Legacy: "IPR","IPR2","CentralAtomFraction","StdDev","StdDev2","ExcessKurtosis","FringeVisibility","FourierPower"; profile metrics (see ProfileMetrics): "Width","QuantileWidth","IPRWidth","CoreWidth","TailFraction","EscapeDistance","Asymmetry","AtomNumber"
         InvertOmegaAxis logical = true % Low frequencies at top of image
-        NoiseFloor double = 0 % For StdDev2 background correction cutoff
+        NoiseFloor double = 0 % Legacy StdDev2/ExcessKurtosis only: per-pixel cutoff as fraction of peak
+
+        % --- Preprocessing for the profile metrics. Defaults leave the data untouched
+        % (no crop, no background, no window) so the raw result can be inspected first.
+        BackgroundMethod string {mustBeMember(BackgroundMethod,["None","EdgeMean","SideBand"])} = "None" % "SideBand": per-row background from the atom-free columns beside the cloud (recommended); "EdgeMean": mean of both y-ends of the profile (as in StdDev2)
+        BgEdgeFraction double = 0.10 % EdgeMean only: fraction of the profile at each y-end treated as background
+        TransverseCrop string {mustBeMember(TransverseCrop,["None","Auto"])} = "None" % "Auto": sum only the columns holding the cloud (found per run from the x-profile)
+        TransverseCropSigma double = 3 % Auto crop / SideBand cloud half-width, in units of the transverse sigma (FWHM/2.355)
+        NoiseSigma double = 0 % >0: analyse only the outermost y-span where the smoothed profile exceeds NoiseSigma x per-pixel noise; 0 = off. Keep <~1: larger values also cut faint, broad (escaping) components, i.e. the signal
+
+        SmoothPx double = 5 % Smoothing window [px] used ONLY for locating things (crop, peak, window); metrics use unsmoothed data
+        QuantileLevel double = 0.1 % QuantileWidth: interval holding the central (1-2q) of the atoms
+        TailCenter string {mustBeMember(TailCenter,["Trial","Run","Peak"])} = "Trial" % Center for TailFraction and EscapeDistance: "Trial" = median atom position over all runs (trap center), "Run" = this run's median atom position, "Peak" = brightest peak (original behaviour). Asymmetry always uses "Trial"
+        EscapeQuantile double = 0.9 % EscapeDistance: fraction of atoms within the reported distance of the center (0.5 = typical, 0.9 = outer extent)
+        TailSigmas double = 3 % TailFraction half-window in units of a reference sigma: 10th-percentile QuantileWidth of the scan ("Trial"/"Run") or this run's peak sigma ("Peak")
+        TailWindowUm double = NaN % TailFraction: fixed half-window [um] (e.g. size of an unmodulated cloud), overrides TailSigmas; NaN = auto
         UseDimensionlessAxes logical = true % Toggle between alpha/Omega or raw variables
         ModDepthVariable string = "hw_KPModDepthAlpha" % HardwareData field storing dimensionless alpha (fixed value display in 1D freq scans)
         ModFreqVariable string = "hw_KPModFreq" % HardwareData field storing modulation frequency in Hz (fixed value display in 1D depth scans)
@@ -15,9 +30,22 @@ classdef KapitzaPhaseDiagram < BecAnalysis
         MetricValue double % 1D array of computed metric per run
     end
 
+    properties (Constant, Hidden)
+        % Metrics computed from the shared preprocessing pipeline (preprocessProfile)
+        ProfileMetrics = ["Width","QuantileWidth","IPRWidth","CoreWidth","TailFraction","EscapeDistance","Asymmetry","AtomNumber"]
+        % Profile metrics measured about a scan-wide center (recomputed for all runs at each figure update)
+        CenterMetrics = ["TailFraction","EscapeDistance","Asymmetry"]
+    end
+
     properties (Hidden, Transient)
         PhaseImage % Handle to imagesc object
         DimensionlessScaleCache = struct('beta', [], 'f0', [], 'ok', false) % Cache to avoid rebuilding OpticalLattice every call
+        ProfileData % Per-run y-profiles (atoms/row, after background + window), for trial-level TailFraction references
+        ProfileDyUm % Pixel size [um] of ProfileData
+        RunCenterUm % Per-run median atom position [um]
+        RunSigmaUm % Per-run QuantileWidth [um]
+        RunPeakUm % Per-run brightest-peak position [um]
+        RunCoreSigmaUm % Per-run CoreWidth [um]
     end
 
     methods
@@ -48,6 +76,11 @@ classdef KapitzaPhaseDiagram < BecAnalysis
             end
             
             obj.MetricValue = [];
+            obj.ProfileData = [];
+            obj.RunCenterUm = [];
+            obj.RunSigmaUm = [];
+            obj.RunPeakUm = [];
+            obj.RunCoreSigmaUm = [];
             obj.DimensionlessScaleCache = struct('beta', [], 'f0', [], 'ok', false); % Reset cache for new trial
 
             ax = gca(fig);
@@ -81,10 +114,26 @@ classdef KapitzaPhaseDiagram < BecAnalysis
             pixelSize = becExp.Acquisition.PixelSizeReal;
             
             % Compute Metric
+            if ismember(obj.MetricName, obj.ProfileMetrics)
+                [prof, y, info] = obj.preprocessProfile(adData, pixelSize);
+                % Keep per-run profile + summary so TailFraction can use scan-wide references
+                obj.ProfileData(:, runIdx) = prof .* info.win;
+                obj.ProfileDyUm = pixelSize * 1e6;
+                obj.RunCenterUm(end+1:runIdx) = NaN; % pad skipped runs with NaN, not 0
+                obj.RunSigmaUm(end+1:runIdx) = NaN;
+                obj.RunPeakUm(end+1:runIdx) = NaN;
+                obj.RunCoreSigmaUm(end+1:runIdx) = NaN;
+                obj.RunCenterUm(runIdx) = info.yMedian;
+                obj.RunSigmaUm(runIdx) = info.sigmaQ;
+                obj.RunPeakUm(runIdx) = info.yPeak;
+                obj.RunCoreSigmaUm(runIdx) = info.coreSigma;
+                obj.MetricValue(runIdx) = obj.profileMetricValue(prof, y, info, pixelSize, obj.MetricName);
+                return
+            end
             switch obj.MetricName
                 case "IPR"
                     val = obj.computeIPR(adData);
-                case "IPR22"
+                case {"IPR2", "IPR22"} % "IPR22" kept for backwards compatibility (was a typo)
                     val = obj.computeIPR2(adData);
                 case "CentralAtomFraction"
                     val = obj.computeCentralAtomFraction(adData);
@@ -108,6 +157,9 @@ classdef KapitzaPhaseDiagram < BecAnalysis
         function updateFigure(obj, ~)
             if ~ishandle(obj.Chart(1).Figure) || isempty(obj.MetricValue)
                 return
+            end
+            if ismember(obj.MetricName, obj.CenterMetrics)
+                obj.recomputeCenterMetrics(); % scan-wide reference changes as runs arrive
             end
             fig = obj.Chart(1).Figure;
             ax = gca(fig);
@@ -183,7 +235,8 @@ classdef KapitzaPhaseDiagram < BecAnalysis
             obj.PhaseImage.XData = xPlot;
             obj.PhaseImage.YData = yPlot;
             obj.PhaseImage.CData = metric2D;
-            
+            obj.PhaseImage.AlphaData = double(~isnan(metric2D)); % NaN (failed/no-signal) tiles transparent instead of min color
+
             % Smart Axis Ticks and Padding
             uX = unique(xPlot);
             uY = unique(yPlot);
@@ -320,7 +373,8 @@ classdef KapitzaPhaseDiagram < BecAnalysis
             ax.YLabel.Interpreter = "latex";
             ax.XLabel.FontSize = 14;
             ax.YLabel.FontSize = 14;
-            
+            obj.PhaseImage.AlphaData = double(~isnan(obj.PhaseImage.CData));
+
             obj.applyColorLimitsAndColorbar(ax, metricSorted);
             obj.buildTitle(ax);
         end
@@ -493,19 +547,37 @@ classdef KapitzaPhaseDiagram < BecAnalysis
                 maxAbs = 0.75*max(abs(metricData(:)));
                 if isempty(maxAbs) || maxAbs == 0, maxAbs = 0.75; end % Fallback for empty/zero grids
                 clim(ax, [-maxAbs, maxAbs]);
+            elseif obj.MetricName == "Asymmetry" % symmetric about 0 so the sign is readable
+                maxAbs = max(abs(metricData(:)));
+                if isempty(maxAbs) || ~isfinite(maxAbs) || maxAbs == 0, maxAbs = 1; end
+                clim(ax, [-maxAbs, maxAbs]);
             else
                 clim(ax, 'auto'); % Auto scale for all other metrics
             end
             
             % Update Colorbar Label
             cb = colorbar(ax);
-            if (obj.MetricName == "StdDev2" || obj.MetricName == "ExcessKurtosis") && obj.NoiseFloor > 0
-                cb.Label.String = obj.MetricName + " (" + num2str(obj.NoiseFloor * 100) + "\% Cutoff)";
-            else
-                cb.Label.String = obj.MetricName;
-            end
+            cb.Label.String = obj.metricLabel();
             cb.Label.Interpreter = "latex";
             cb.Label.FontSize = 14;
+        end
+
+        function s = metricLabel(obj)
+            % Colorbar label: metric name, units, and the preprocessing that produced it
+            % (so a saved figure records its own settings).
+            s = obj.MetricName;
+            if ismember(obj.MetricName, obj.ProfileMetrics)
+                if ismember(obj.MetricName, ["Width","QuantileWidth","IPRWidth","CoreWidth","EscapeDistance"])
+                    s = s + " ($\mu$m)";
+                end
+                opts = strings(0);
+                if obj.BackgroundMethod ~= "None", opts(end+1) = obj.BackgroundMethod; end
+                if obj.TransverseCrop ~= "None", opts(end+1) = "crop " + obj.TransverseCropSigma + "$\sigma$"; end
+                if obj.NoiseSigma > 0, opts(end+1) = "win " + obj.NoiseSigma + "$\sigma$"; end
+                if ~isempty(opts), s = s + " [" + strjoin(opts, ", ") + "]"; end
+            elseif (obj.MetricName == "StdDev2" || obj.MetricName == "ExcessKurtosis") && obj.NoiseFloor > 0
+                s = s + " (" + num2str(obj.NoiseFloor * 100) + "\% Cutoff)";
+            end
         end
 
         function buildTitle(obj, ax)
@@ -542,6 +614,274 @@ classdef KapitzaPhaseDiagram < BecAnalysis
                 "~E_{\mathrm{R}},\ \mathrm{" + invStr + "},~" + timeOrCyclesStr + "$";
             ax.Title.Interpreter = "latex";
             ax.Title.FontSize = 16;
+        end
+
+        %% Profile-metric pipeline
+        function [prof, y, info] = preprocessProfile(obj, adData, px)
+            % Collapse one AD image (rows = y = lattice, cols = x) to a y-profile in atoms per
+            % pixel row. Every position/size is taken from the data itself:
+            %   1) cloud x-position/extent  2) background  3) noise  4) core peak  5) signal window
+            adData(~isfinite(adData)) = 0;
+            [nY, nX] = size(adData);
+            sp = max(1, obj.SmoothPx);
+
+            % 1) Transverse extent: FWHM of the x-profile around its maximum. The dynamics is
+            %    along y only, so the cloud's x-extent is set by the transverse confinement.
+            %    (Median baseline assumes the cloud fills less than half the ROI width.)
+            xProf = sum(adData, 1);
+            xs = smoothdata(xProf - median(xProf), "gaussian", sp);
+            [xPk, xc] = max(xs);
+            cloudCols = 1:nX;
+            if xPk > 0
+                [lo, hi] = localHalfMax(xs, xc);
+                hw = ceil(obj.TransverseCropSigma * max(1, (hi - lo) / 2.355));
+                cloudCols = max(1, xc - hw) : min(nX, xc + hw);
+            end
+            sideCols = setdiff(1:nX, cloudCols);
+            sumCols = 1:nX;
+            if obj.TransverseCrop == "Auto"
+                sumCols = cloudCols; % Empty columns only add noise (and offset) to every y-row
+            end
+            profRaw = sum(adData(:, sumCols), 2) * px^2;
+
+            % 2) Background
+            switch obj.BackgroundMethod
+                case "SideBand"
+                    % Columns beside the cloud see the same y-dependent dust/fringe residuals but
+                    % never atoms -- unlike the y-ends, which fast-moving atoms can reach. Per row,
+                    % fit bg = a + b*x (slope only if both sides exist), then smooth a,b along y.
+                    if numel(sideCols) >= 2
+                        twoSided = any(sideCols < cloudCols(1)) && any(sideCols > cloudCols(end));
+                        A = ones(numel(sideCols), 1);
+                        if twoSided, A = [A, sideCols(:)]; end
+                        coef = smoothdata(A \ adData(:, sideCols).', 2, "movmean", sp); % (1 or 2) x nY
+                        bg = repmat(coef(1, :).', 1, nX);
+                        if twoSided, bg = bg + coef(2, :).' * (1:nX); end
+                        adData = adData - bg;
+                    end
+                    prof = sum(adData(:, sumCols), 2) * px^2;
+                case "EdgeMean"
+                    nE = max(1, round(nY * obj.BgEdgeFraction));
+                    prof = profRaw - mean(profRaw([1:nE, nY-nE+1:nY]));
+                otherwise
+                    prof = profRaw;
+            end
+
+            % 3) Per-pixel noise: robust (MAD) std of pixel-to-pixel differences. The smooth atomic
+            %    signal barely contributes, so no region has to be assumed empty.
+            d = diff(prof);
+            sigma = 1.4826 * median(abs(d - median(d))) / sqrt(2);
+
+            % 4) Core = densest feature, located on a smoothed copy
+            dy = px * 1e6; % um per pixel
+            y = (1:nY)' * dy;
+            ps = smoothdata(prof, "gaussian", sp);
+            [pk, iPk] = max(ps);
+            coreSigma = NaN;
+            if pk > 0
+                [lo, hi] = localHalfMax(ps, iPk);
+                coreSigma = (hi - lo) * dy / 2.355;
+            end
+
+            % 5) Optional window: keep the outermost y-span where the smoothed profile exceeds
+            %    NoiseSigma*sigma (runs shorter than the smoothing kernel = specks, ignored).
+            %    Noise inside the span is kept (zero-mean -> unbiased moments), gaps between
+            %    separated lobes are not cut, and far-tail noise loses its (y-yc)^2 leverage.
+            win = true(nY, 1);
+            if obj.NoiseSigma > 0
+                above = ps > obj.NoiseSigma * sigma;
+                e = diff([false; above; false]);
+                st = find(e == 1);
+                en = find(e == -1) - 1;
+                ok = (en - st + 1) >= sp;
+                win(:) = false; % Nothing detected -> metric NaN rather than a noise number
+                if any(ok)
+                    win(min(st(ok)) : max(en(ok))) = true;
+                end
+            end
+            % 6) Atom-weighted position summary: median position and QuantileWidth
+            yq = localQuantiles(y, prof .* win, [obj.QuantileLevel, 0.5, 1 - obj.QuantileLevel]);
+            sigmaQ = (yq(3) - yq(1)) / (2 * sqrt(2) * erfinv(1 - 2 * obj.QuantileLevel));
+            info = struct('sigma', sigma, 'win', win, 'ps', ps, 'profRaw', profRaw, ...
+                'cloudCols', cloudCols, 'yPeak', y(iPk), 'coreSigma', coreSigma, ...
+                'yMedian', yq(2), 'sigmaQ', sigmaQ);
+        end
+
+        function yc = refCenter(obj, info, mode)
+            % Reference center [um]. "Trial": median atom position over the scan = trap center
+            % (falls back to this run's median before any scan data exist); "Run": this run's
+            % median atom position; "Peak": brightest peak (poor for multimodal profiles).
+            switch mode
+                case "Peak"
+                    yc = info.yPeak;
+                case "Run"
+                    yc = info.yMedian;
+                otherwise
+                    yc = info.yMedian;
+                    c = obj.RunCenterUm(isfinite(obj.RunCenterUm));
+                    if ~isempty(c)
+                        yc = median(c);
+                    end
+            end
+        end
+
+        function [yc, hw] = tailWindow(obj, info)
+            % TailFraction window: centered on refCenter(TailCenter) and sized from the most
+            % compact clouds in the scan (10th-percentile QuantileWidth), so TailFraction is the
+            % "fraction of atoms outside the region a compact cloud occupies".
+            yc = obj.refCenter(info, obj.TailCenter);
+            if obj.TailCenter == "Peak"
+                s = info.coreSigma;
+            else
+                s = info.sigmaQ; % fallback before any scan reference exists
+                ref = sort(obj.RunSigmaUm(isfinite(obj.RunSigmaUm)));
+                if ~isempty(ref)
+                    s = ref(max(1, ceil(0.1 * numel(ref))));
+                end
+            end
+            hw = obj.TailSigmas * s;
+            if isfinite(obj.TailWindowUm) && obj.TailWindowUm > 0
+                hw = obj.TailWindowUm;
+            end
+        end
+
+        function recomputeCenterMetrics(obj)
+            % Re-evaluate the center-referenced metrics (CenterMetrics) for all stored runs, so
+            % every tile uses the same scan-wide reference (it changes as runs arrive).
+            nR = min([numel(obj.MetricValue), size(obj.ProfileData, 2), numel(obj.RunCenterUm), numel(obj.RunPeakUm)]);
+            y = (1:size(obj.ProfileData, 1))' * obj.ProfileDyUm;
+            for r = 1:nR
+                info = struct('win', true(size(y)), 'yMedian', obj.RunCenterUm(r), ...
+                    'sigmaQ', obj.RunSigmaUm(r), 'yPeak', obj.RunPeakUm(r), 'coreSigma', obj.RunCoreSigmaUm(r));
+                obj.MetricValue(r) = obj.profileMetricValue(obj.ProfileData(:, r), y, info, ...
+                    obj.ProfileDyUm * 1e-6, obj.MetricName);
+            end
+        end
+
+        function val = profileMetricValue(obj, prof, y, info, px, name)
+            % Lengths are "Gaussian-sigma equivalents" in um: for a Gaussian cloud all four equal
+            % sigma, so their ratios are shape diagnostics (Width is the most tail-sensitive,
+            % QuantileWidth intermediate, IPRWidth density-weighted, CoreWidth ignores tails).
+            p = prof .* info.win;
+            N = sum(p);
+            val = NaN;
+            if name == "AtomNumber" % Loss / heating out of the ROI is itself an instability signature
+                val = N;
+                return
+            end
+            if N <= 0
+                return
+            end
+            switch name
+                case "Width" % rms width without clipping negative noise (clipping rectifies noise into a positive pedestal)
+                    yc = sum(y .* p) / N;
+                    val = sqrt(abs(sum((y - yc).^2 .* p) / N));
+                case "QuantileWidth" % width of the central (1-2q) of atoms; tail noise only enters via the cumulative sum
+                    val = info.sigmaQ;
+                case "IPRWidth" % 1/IPR with the noise bias removed: <(p+n)^2> = p^2 + sigma^2 per pixel
+                    denom = sum(p.^2) - nnz(info.win) * info.sigma^2;
+                    if denom > 0
+                        val = N^2 / denom * px * 1e6 / (2 * sqrt(pi)); % Gaussian: N^2/sum(p^2) = 2*sqrt(pi)*sigma/dy
+                    end
+                case "CoreWidth" % FWHM/2.355 of the densest feature
+                    val = info.coreSigma;
+                case "TailFraction" % fraction of atoms outside the tail window (successor of CentralAtomFraction)
+                    [yc, hw] = obj.tailWindow(info);
+                    val = localTailFraction(y, p, yc, hw);
+                case "EscapeDistance" % fold the profile about the center: distance within which EscapeQuantile of the atoms lie
+                    yc = obj.refCenter(info, obj.TailCenter); % packets leaving in +y and -y count alike
+                    if isfinite(yc)
+                        [ds, idx] = sort(abs(y - yc));
+                        val = localQuantiles(ds, p(idx), obj.EscapeQuantile);
+                    end
+                case "Asymmetry" % (N(y > yc) - N(y < yc)) / N about the trap center; +1 = all atoms at larger y (lower in the AD image)
+                    yc = obj.refCenter(info, "Trial"); % always scan-wide: a per-run median would give ~0 by construction
+                    val = (sum(p(y > yc)) - sum(p(y < yc))) / N;
+            end
+        end
+
+        function plotProfile(obj, runIdx, ax1, ax2)
+            % Diagnostic for one run: shows what the profile metrics see (crop, background,
+            % window, core) and the value of every profile metric. Use it to choose
+            % BackgroundMethod / TransverseCrop / NoiseSigma before trusting a phase diagram.
+            % Optional ax1 (image) / ax2 (profile) draw into existing axes (used by kpdExplorer);
+            % otherwise a new figure is created.
+            becExp = obj.BecExp;
+            ad = becExp.Ad.AdData(:, :, runIdx);
+            px = becExp.Acquisition.PixelSizeReal;
+            [p, y, info] = obj.preprocessProfile(ad, px);
+            [yc, hw] = obj.tailWindow(info); % uses scan references from the last refresh with a profile metric
+            dy = px * 1e6;
+            hasTail = isfinite(yc) && isfinite(hw);
+            yTrap = obj.refCenter(info, "Trial"); % Asymmetry center
+            yEsc = obj.refCenter(info, obj.TailCenter); % EscapeDistance center
+            rEsc = obj.profileMetricValue(p, y, info, px, "EscapeDistance");
+            green = [0 0.6 0];
+
+            if nargin < 4
+                fig = figure(Name = "KapitzaPhaseDiagram profile, run " + runIdx);
+                tl = tiledlayout(fig, 1, 4, TileSpacing = "compact");
+                ax1 = nexttile(tl);
+                ax2 = nexttile(tl, [1 3]);
+            else
+                % cla leaves xline/yline (ConstantLine) objects behind -> delete them explicitly
+                delete(findall([ax1, ax2], "-isa", "matlab.graphics.chart.decoration.ConstantLine"));
+                cla(ax1);
+                cla(ax2);
+                legend(ax2, "off");
+            end
+
+            imagesc(ax1, ad);
+            ax1.Colormap = becExp.Ad.Colormap;
+            xline(ax1, info.cloudCols([1 end]) + [-0.5 0.5], "--w");
+            if hasTail
+                yline(ax1, (yc + [-hw hw]) / dy, "--m", LineWidth = 1.5); % image rows = y / dy
+            end
+            if obj.NoiseSigma > 0 && any(info.win)
+                iw = find(info.win);
+                yline(ax1, iw([1 end]), "-r");
+            end
+            if isfinite(yTrap)
+                yline(ax1, yTrap / dy, "-", Color = green, LineWidth = 1.5);
+            end
+            if isfinite(rEsc)
+                yline(ax1, (yEsc + [-rEsc rEsc]) / dy, "--", Color = green, LineWidth = 1.5);
+            end
+            title(ax1, "AD, cloud columns, windows");
+
+            hold(ax2, "on")
+            plot(ax2, y, info.profRaw, Color = [0.7 0.7 0.7], DisplayName = "raw");
+            plot(ax2, y, p, "k", DisplayName = "after background");
+            plot(ax2, y, info.ps, "b", LineWidth = 1.5, DisplayName = "smoothed (detection only)");
+            yline(ax2, 0, ":", HandleVisibility = "off");
+            if obj.NoiseSigma > 0
+                yline(ax2, obj.NoiseSigma * info.sigma, "--r", DisplayName = "window threshold");
+                iw = find(info.win);
+                if ~isempty(iw)
+                    xline(ax2, y(iw([1 end])), "-r", HandleVisibility = "off");
+                end
+            end
+            if hasTail
+                h = xline(ax2, yc + [-hw hw], "--m", LineWidth = 1.5, ...
+                    DisplayName = "TailFraction window (" + obj.TailCenter + ")");
+                h(2).HandleVisibility = "off";
+            end
+            if isfinite(yTrap)
+                xline(ax2, yTrap, "-", Color = green, LineWidth = 1.5, DisplayName = "trap center (Asymmetry)");
+            end
+            if isfinite(rEsc)
+                h = xline(ax2, yEsc + [-rEsc rEsc], "--", Color = green, LineWidth = 1.5, ...
+                    DisplayName = "EscapeDistance (" + round(100 * obj.EscapeQuantile) + "% of atoms)");
+                h(2).HandleVisibility = "off";
+            end
+            plot(ax2, info.yPeak, max(info.ps), "vm", MarkerFaceColor = "m", DisplayName = "CoreWidth peak");
+            hold(ax2, "off")
+            xlabel(ax2, "y (\mum)");
+            ylabel(ax2, "atoms / pixel row");
+            legend(ax2, Location = "best");
+            vals = arrayfun(@(n) obj.profileMetricValue(p, y, info, px, n), obj.ProfileMetrics);
+            title(ax2, "Run " + runIdx + ",  per-pixel noise \sigma = " + num2str(info.sigma, 3));
+            subtitle(ax2, strjoin(obj.ProfileMetrics + " = " + compose("%.3g", vals), ",  "));
         end
 
         %% Calculation Helpers
@@ -768,6 +1108,42 @@ classdef KapitzaPhaseDiagram < BecAnalysis
             obj.updateFigure(obj.BecExp.NCompletedRun);
         end
     end
+end
+
+function yq = localQuantiles(y, p, qs)
+    % Positions where the cumulative atom fraction first reaches each qs (linear interpolation;
+    % first crossing because the cumulative sum is not monotonic with noise).
+    yq = NaN(size(qs));
+    N = sum(p);
+    if N <= 0, return; end
+    c = cumsum(p) / N;
+    for k = 1:numel(qs)
+        i = find(c >= qs(k), 1);
+        if i == 1
+            yq(k) = y(1);
+        else
+            yq(k) = y(i-1) + (qs(k) - c(i-1)) / (c(i) - c(i-1)) * (y(i) - y(i-1));
+        end
+    end
+end
+
+function tf = localTailFraction(y, p, yc, hw)
+    % Fraction of atoms outside |y - yc| <= hw (NaN if undefined).
+    tf = NaN;
+    N = sum(p);
+    if N > 0 && isfinite(yc) && isfinite(hw)
+        tf = 1 - sum(p(abs(y - yc) <= hw)) / N;
+    end
+end
+
+function [lo, hi] = localHalfMax(v, i0)
+    % Fractional indices where v drops below v(i0)/2 on either side of i0 (linear interpolation).
+    h = v(i0) / 2;
+    n = numel(v);
+    i = find(v(1:i0) < h, 1, "last");
+    if isempty(i), lo = 1; else, lo = i + (h - v(i)) / (v(i+1) - v(i)); end
+    j = find(v(i0:n) < h, 1, "first") + i0 - 1;
+    if isempty(j), hi = n; else, hi = j - 1 + (v(j-1) - h) / (v(j-1) - v(j)); end
 end
 
 function s = localLatexEscape(s)

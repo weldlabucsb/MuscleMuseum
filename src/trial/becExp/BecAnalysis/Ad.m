@@ -27,11 +27,11 @@ classdef Ad < BecAnalysis
         Colormap = slanCM("inferno") % Colormap function handle for atomic density visualization
         GifSpeed double = 1 % Playback speed multiplier for the AD animation GIF(s); %2 = twice as fast, 0.5 = half speed
         GifMode string {mustBeMember(GifMode,["TrialRoi","Zoom"])} = "TrialRoi" % 2D-scan GIF cropping mode: "TrialRoi" uses the full trial ROI unchanged (default), "Zoom" crops vertically to +/-CropExtentY pixels around the ROI's vertical center, mirroring kpAdGif's default framing
-        CropExtentY double = 200 % Half-height [pixels] kept around the ROI's vertical center when GifMode="Zoom"; %larger values are MORE zoomed out along y
+        CropExtentY double = 245 % Half-height [pixels] kept around the ROI's vertical center when GifMode="Zoom"; %larger values are MORE zoomed out along y
         CustomTitleString string = "" % Optional AdMix title suffix, when set, replaces the default trial-name text
         CustomXLabelString string = "" % Optional AdMix x-axis label, empty uses BecExp.XLabel
         CustomYLabelString string = "" % Optional AdMix y-axis label, empty uses the default label
-        MaxAdMixTickLabels double {mustBeInteger,mustBePositive} = 35 % Maximum labeled scan positions per AdMix axis
+        MaxAdMixTickLabels double {mustBeInteger,mustBePositive} = 25 % Maximum labeled scan positions per AdMix axis
     end
 
     properties (SetAccess = private)
@@ -159,7 +159,7 @@ classdef Ad < BecAnalysis
                         phi = -pi/3;
                         fprintf("hw_phasePlatePhi is not defined. Setting phi=%.4f", phi);
                     end
-                    disp(phi);
+                    % disp(phi);
                     
                     freqlistPCI_Imaging=becExp.HardwareData.hw_ImagingPci;
                     freqPCI_Imaging=freqlistPCI_Imaging(runIdx);
@@ -182,10 +182,10 @@ classdef Ad < BecAnalysis
                     %ratios for the given phase spot plate.
                     Imin=min((3-2*cos(phi)-4*sin(phi/2)), (3-2*cos(phi)+4*sin(phi/2)));
                     Imax=max((3-2*cos(phi)-4*sin(phi/2)), (3-2*cos(phi)+4*sin(phi/2)));
-                    disp(Imin);
-                    disp(Imax);
-                    disp(size(obj.AdData(:,:,runIdx)));
-                    disp(size(min(obj.AdData(:,:,runIdx), Imax)));
+                    % disp(Imin);
+                    % disp(Imax);
+                    % disp(size(obj.AdData(:,:,runIdx)));
+                    % disp(size(min(obj.AdData(:,:,runIdx), Imax)));
 
                     obj.AdData(:,:,runIdx)=min(obj.AdData(:,:,runIdx), Imax);
                     obj.AdData(:,:,runIdx)=max(obj.AdData(:,:,runIdx), Imin);
@@ -401,7 +401,7 @@ classdef Ad < BecAnalysis
             tickPositions = (tickSpace/2):tickSpace:(tickSpace*double(nRun)-tickSpace/2);
             keep = obj.adMixTickIndices(nRun, obj.MaxAdMixTickLabels);
             ax.XTick = tickPositions(keep);
-            ax.XTickLabel = string(round(xTick(keep),4));
+            ax.XTickLabel = string(round(xTick(keep),3));
             if numel(keep) < nRun
                 ax.XTickLabelRotation = 30;
             end

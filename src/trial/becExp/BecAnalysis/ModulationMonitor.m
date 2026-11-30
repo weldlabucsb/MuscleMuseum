@@ -291,8 +291,8 @@ classdef ModulationMonitor < BecAnalysis
                     exportgraphics(obj.H.Tab(k), c.Path + "_" + name + ".png", ...
                         'Resolution', 150);
                 catch ME
-                    warning("ModulationMonitor: could not export tab %s (%s)", ...
-                        obj.TabNames(k), ME.message);
+                    %warning("ModulationMonitor: could not export tab %s (%s)", obj.TabNames(k), ME.message);
+                    warning("ModulationMonitor: could not export tab %s (%s)", obj.TabNames(k));
                 end
             end
             try

@@ -685,6 +685,8 @@ classdef BecExp < Trial
                         obj.Acquisition.setCameraParameterAbsorption;
                         obj.Acquisition.setCallback(@(src,evt) saveBecImageAbsorption(src,evt,obj));
                     case "Dispersive"
+                        obj.Acquisition.setCameraParameterAbsorption;
+                        obj.Acquisition.setCallback(@(src,evt) saveBecImageAbsorption(src,evt,obj));
 
                     case "Fluorescence"
 
