@@ -475,7 +475,7 @@ classdef Ad < BecAnalysis
             xTickPositions = (tickSpace/2):tickSpace:(tickSpace*double(nx)-tickSpace/2);
             keepX = obj.adMixTickIndices(nx, obj.MaxAdMixTickLabels);
             ax.XTick = xTickPositions(keepX);
-            ax.XTickLabel = string(round(xTick(keepX),4));
+            ax.XTickLabel = string(round(xTick(keepX),10));
             if numel(keepX) < nx
                 ax.XTickLabelRotation = 30;
             end
